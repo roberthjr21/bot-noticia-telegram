@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Iterator, Iterable
 from pathlib import Path
+import json
 import sqlite3
 
 from .news import DEFAULT_TOPICS, TOPICS
@@ -75,11 +76,20 @@ class Database:
                     source TEXT NOT NULL,
                     published_at TEXT NOT NULL,
                     description TEXT NOT NULL DEFAULT '',
+                    practical_detail TEXT NOT NULL DEFAULT '',
+                    related_headlines TEXT NOT NULL DEFAULT '[]',
                     first_seen TEXT NOT NULL,
                     PRIMARY KEY (chat_id, fingerprint),
                     FOREIGN KEY(chat_id) REFERENCES subscribers(chat_id) ON DELETE CASCADE
                 );
                 CREATE INDEX IF NOT EXISTS idx_news_history_time ON news_history(chat_id, first_seen);
+                CREATE TABLE IF NOT EXISTS digest_audio (
+                    chat_id INTEGER NOT NULL REFERENCES subscribers(chat_id) ON DELETE CASCADE,
+                    message_id INTEGER NOT NULL,
+                    script TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY(chat_id, message_id)
+                );
                 CREATE TABLE IF NOT EXISTS delivery_events (
                     chat_id INTEGER NOT NULL,
                     kind TEXT NOT NULL CHECK (kind IN ('daily', 'weekly', 'alert')),
@@ -101,11 +111,24 @@ class Database:
             """)
             # Migración no destructiva: conserva las suscripciones existentes.
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(subscribers)")}
+            history_columns = {row["name"] for row in conn.execute("PRAGMA table_info(news_history)")}
+            if "practical_detail" not in history_columns:
+                conn.execute("ALTER TABLE news_history ADD COLUMN practical_detail TEXT NOT NULL DEFAULT ''")
+            if "related_headlines" not in history_columns:
+                conn.execute("ALTER TABLE news_history ADD COLUMN related_headlines TEXT NOT NULL DEFAULT '[]'")
             if "voice_enabled" not in columns:
                 conn.execute(
                     "ALTER TABLE subscribers ADD COLUMN voice_enabled INTEGER NOT NULL DEFAULT 0 "
                     "CHECK (voice_enabled IN (0, 1))"
                 )
+            if conn.execute("PRAGMA user_version").fetchone()[0] == 0:
+                # Ofrece los subtemas a quienes ya seguían la categoría correspondiente.
+                for parent, child in (("colombia", "barranquilla"), ("programacion", "sistemas")):
+                    conn.execute(
+                        "INSERT OR IGNORE INTO preferences(chat_id, topic) "
+                        "SELECT chat_id, ? FROM preferences WHERE topic = ?", (child, parent),
+                    )
+                conn.execute("PRAGMA user_version=1")
 
     def subscribe(self, chat_id: int, user_id: int, default_time: str) -> None:
         with self.connect() as conn:
@@ -223,19 +246,54 @@ class Database:
 
     def record_news(self, chat_id: int, items: Iterable[NewsItem]) -> None:
         """Conserva únicamente artículos que se hayan entregado correctamente al chat."""
-        now = datetime.now(timezone.utc).isoformat()
         with self.connect() as conn:
-            conn.executemany(
-                "INSERT OR IGNORE INTO news_history"
-                "(chat_id, fingerprint, topic, title, url, source, published_at, description, first_seen)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                [
-                    (chat_id, item.fingerprint, item.topic, item.title, item.url,
-                     item.source, item.published.astimezone(timezone.utc).isoformat(),
-                     item.description, now)
-                    for item in items if item.published is not None
-                ],
-            )
+            self._insert_articles(conn, chat_id, items)
+
+    @staticmethod
+    def _insert_articles(conn: sqlite3.Connection, chat_id: int, items: Iterable[NewsItem]) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        conn.executemany(
+            "INSERT OR IGNORE INTO news_history"
+            "(chat_id, fingerprint, topic, title, url, source, published_at, description,"
+            " practical_detail, related_headlines, first_seen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ((chat_id, item.fingerprint, item.topic, item.title, item.url, item.source,
+              item.published.astimezone(timezone.utc).isoformat(), item.description,
+              item.practical_detail, json.dumps(item.related_headlines, ensure_ascii=False), now)
+             for item in items if item.published is not None),
+        )
+
+    def story_history(self, chat_id: int) -> list[NewsItem]:
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=45)).isoformat()
+        with self.connect() as conn:
+            return [
+                NewsItem(row["topic"], row["title"], row["url"], row["source"],
+                         datetime.fromisoformat(row["published_at"]), row["description"], row["fingerprint"],
+                         related_headlines=tuple(json.loads(row["related_headlines"])),
+                         practical_detail=row["practical_detail"])
+                for row in conn.execute(
+                    "SELECT * FROM news_history WHERE chat_id = ? AND first_seen >= ?", (chat_id, cutoff)
+                )
+            ]
+
+    def record_digest(self, chat_id: int, message_id: int, script: str, items: Iterable[NewsItem]) -> None:
+        """Guarda el guion y las noticias de un mensaje confirmado en una misma transacción."""
+        now = datetime.now(timezone.utc)
+        with self.connect() as conn:
+            conn.execute("INSERT INTO digest_audio(chat_id, message_id, script, created_at) VALUES (?,?,?,?)",
+                         (chat_id, message_id, script, now.isoformat()))
+            self._insert_articles(conn, chat_id, items)
+            conn.execute("DELETE FROM digest_audio WHERE chat_id = ? AND created_at < ?",
+                         (chat_id, (now - timedelta(days=45)).isoformat()))
+
+    def digest_audio(self, chat_id: int, message_id: int | None = None) -> str | None:
+        with self.connect() as conn:
+            if message_id is None:
+                row = conn.execute("SELECT script FROM digest_audio WHERE chat_id = ? "
+                                   "ORDER BY message_id DESC LIMIT 1", (chat_id,)).fetchone()
+            else:
+                row = conn.execute("SELECT script FROM digest_audio WHERE chat_id = ? AND message_id = ?",
+                                   (chat_id, message_id)).fetchone()
+            return row["script"] if row else None
 
     def weekly_news(self, chat_id: int, days: int = 7) -> list[dict]:
         cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
@@ -337,3 +395,4 @@ class Database:
             conn.execute("DELETE FROM delivered WHERE sent_at < ?", (cutoff,))
             conn.execute("DELETE FROM news_history WHERE first_seen < ?", (cutoff,))
             conn.execute("DELETE FROM delivery_events WHERE created_at < ?", (cutoff,))
+            conn.execute("DELETE FROM digest_audio WHERE created_at < ?", (cutoff,))

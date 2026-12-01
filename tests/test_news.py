@@ -77,7 +77,7 @@ class NewsTests(unittest.TestCase):
     def test_balanced_feed_selection_and_exclusion(self):
         def article(topic, title, age):
             return NewsItem(
-                topic, title, "https://example.com/test", "Ejemplo",
+                topic, title, f"https://example.com/{fingerprint_for(title)}", "Ejemplo",
                 datetime.now(timezone.utc) - timedelta(hours=age),
                 "", fingerprint_for(title),
             )
