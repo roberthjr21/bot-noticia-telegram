@@ -1,8 +1,8 @@
 # 🗞 NewsBot — tu bot de noticias en Telegram
 
-Bot personalizable para recibir en Telegram noticias recientes sobre inteligencia artificial, programación y desarrollo web, tecnología, videojuegos (incluye PlayStation y GTA), ciberseguridad, Colombia, mundo, ciencia y economía.
+Bot personalizable para recibir en Telegram noticias recientes sobre tecnología, programación, IA, videojuegos (incluidos PlayStation y GTA), Ingeniería de Sistemas, Colombia y Barranquilla. El menú también ofrece ciberseguridad, mundo, ciencia y economía.
 
-**Sin API de noticias de pago, sin base de datos externa y sin servidor web.** Funciona con Python y obtiene titulares y enlaces mediante búsquedas RSS de Google News. No inventa noticias ni crea resúmenes con IA: incluye fragmentos del RSS cuando están disponibles. **El bot solo puede entregar noticias cuando el programa está encendido y tiene internet.**
+Funciona con Python, SQLite y fuentes RSS públicas. Lee la Alcaldía de Barranquilla, PlayStation Latinoamérica, Xataka, BBC Mundo y búsquedas de Google News en español. **Para recibir noticias en Telegram, el equipo que ejecuta el servicio debe estar encendido y conectado a internet.**
 
 ## ✨ Funciones
 
@@ -13,7 +13,8 @@ Bot personalizable para recibir en Telegram noticias recientes sobre inteligenci
 - `/hora 07:30` para elegir cualquier hora en formato de 24 horas.
 - `/pausar` y `/reanudar` para suspender o reactivar las entregas.
 - SQLite conserva usuarios, horarios, temas y enlaces ya enviados entre reinicios.
-- Evita duplicados de titulares entre categorías y evita reenviar un titular ya entregado en resúmenes diarios.
+- Agrupa coberturas de un mismo hecho y consulta el historial del chat antes de enviar otra edición. Si detecta un cambio de fecha, cupos, versión o estado, lo indica como **Actualización**.
+- **🎧 Escuchar este resumen** lee la edición que tienes abierta, aunque después hayas recibido otra.
 - Funcionamiento mediante *long polling*: no necesitas abrir puertos, comprar un dominio ni configurar webhook.
 - Compatible con **Windows 11** y **Linux**.
 
@@ -103,7 +104,8 @@ DATA_DIR=data
 |---|---|
 | `/start` | Registro e interfaz principal. |
 | `/noticias` o `/ahora` | Mostrar hasta 5 noticias recientes según tus temas. |
-| `/categoria ia` | Mostrar noticias de IA. También: `programacion`, `tecnologia`, `videojuegos`, `ciberseguridad`, `colombia`, `mundo`, `ciencia`, `economia`. |
+| `/categoria ia` | Mostrar noticias de IA. También admite `programacion`, `tecnologia`, `videojuegos`, `ciberseguridad`, `colombia`, `barranquilla`, `sistemas`, `mundo`, `ciencia` y `economia`. |
+| `/escuchar` | Oír el último resumen. Como respuesta a un resumen anterior, reproduce esa edición. |
 | `/temas` | Elegir categorías mediante botones. |
 | `/hora 08:00` | Establecer hora diaria. |
 | `/hora` | Mostrar botones con horarios sugeridos. |
@@ -114,14 +116,14 @@ DATA_DIR=data
 | `/miid` | Obtener tu ID de Telegram. |
 | `/ayuda` | Ver lista de comandos. |
 
-El bot intenta seleccionar **una noticia por tema por ronda** para mejorar la variedad. Los resultados y su frescura dependen de Google News RSS; cuando hay noticias sin fecha verificable o más antiguas de 72 horas, el bot las descarta. Los fragmentos no son resúmenes originales y pueden estar vacíos.
+El bot selecciona hasta cinco noticias publicadas en las últimas 72 horas. Tiene en cuenta la fecha, el medio, la variedad y las oportunidades locales de estudio. Una sola noticia relevante puede formar toda la edición. Si se agotan las novedades de tus temas, el resumen puede mostrar actualidad general de Colombia o del mundo. Las consultas con `/categoria` se limitan al tema elegido.
 
 ## 🔊 Escuchar noticias en Telegram
 
-- Envía `/escuchar` para recibir ahora las noticias en texto y audio.
+- Pulsa **🎧 Escuchar este resumen** para oír todos sus titulares, fragmentos y explicaciones en el orden del mensaje. `/escuchar` reproduce el más reciente o aquel al que respondas. En el primer uso, si todavía no hay resumen, prepara uno.
 - Envía `/voz` para activar o desactivar el audio **automático** junto al resumen diario. Se guarda en SQLite, incluso tras reiniciar el bot.
 - También puedes usar los botones **🎧 Escuchar noticias** y **🔊 Activar / desactivar voz**.
-- El bot narra hasta cinco titulares y los fragmentos disponibles del RSS, **no el contenido completo de los artículos**.
+- Los modos rápido, normal y detallado controlan el audio automático. El botón de cada edición y `/escuchar` leen toda esa edición con la voz y la velocidad que elegiste.
 - Por defecto utiliza la voz colombiana `es-CO-SalomeNeural`. Para cambiarla a una voz masculina, añade `TTS_VOICE=es-CO-GonzaloNeural` a tu archivo privado `.env`.
 - La síntesis se realiza en línea con **edge-tts** (servicio de voz de Microsoft), por lo que el texto narrado se envía a ese servicio y requiere internet. No necesita clave de API.
 - Con `ffmpeg` instalado se envían notas de voz OGG/Opus; sin `ffmpeg`, el bot envía un audio MP3 reproducible en Telegram.
@@ -200,8 +202,8 @@ bot-noticia-telegram/
 
 - Necesita una conexión a internet disponible, tanto para obtener noticias como para comunicarse con Telegram.
 - Google News RSS puede fallar temporalmente, limitar consultas o proporcionar menos noticias de las esperadas.
-- El bot envía titulares, fuentes, fragmentos disponibles y enlaces, **no análisis periodísticos generados por IA**.
-- Los titulares duplicados por texto se eliminan; noticias equivalentes redactadas de forma muy distinta pueden seguir apareciendo.
+- El bot distingue el fragmento publicado por el medio de la explicación de su interés. Algunos canales solo entregan un titular o varios titulares relacionados.
+- La comparación usa enlaces, titulares relacionados y coincidencias de texto durante 45 días por chat. Dos artículos con redacciones muy distintas pueden aparecer por separado.
 - No hay envío de mensajes si el equipo está apagado. Para producción 24/7, conviene usar un servidor o VPS.
 - No ejecutar dos copias del mismo bot con el mismo token por *long polling*, porque pueden competir por las actualizaciones.
 
@@ -216,7 +218,7 @@ Esta actualización añade preferencias de narración **por chat**, sin perder l
 2. Selecciona un modo: **⚡ Rápido** (hasta ~1 minuto; hasta 3 titulares), **🎙 Normal** (hasta ~3 minutos; hasta 5 titulares y fragmentos) o **📖 Detallado** (hasta ~5 minutos; incluye medio y fecha cuando están disponibles).
 3. Selecciona la voz: **Predeterminada** (respeta `TTS_VOICE` del `.env`), **Salomé** (`es-CO-SalomeNeural`) o **Gonzalo** (`es-CO-GonzaloNeural`).
 4. Selecciona velocidad **Lenta** (-15 %), **Normal** o **Rápida** (+15 %).
-5. Pulsa **🎧 Probar narración** o envía `/escuchar`.
+5. Pulsa **🎧 Escuchar el último resumen** o envía `/escuchar`.
 
 La duración es un **máximo aproximado**, no una duración garantizada: el bot no inventa contenido ni rellena audios cuando el RSS tiene poca información. Los modos detallados tampoco leen el artículo completo. La narración usa el servicio en línea de Microsoft mediante `edge-tts`.
 
@@ -245,7 +247,7 @@ journalctl --user -u bot-noticias.service -n 30 --no-pager
 
 ### Resúmenes trazables
 
-`/noticias` y los resúmenes diarios muestran «Qué se sabe» basado **solo** en título, fecha, medio y fragmento RSS de Google News. Cuando no hay fragmento, el bot lo indica. No utiliza modelos de IA ni extrae artículos completos, por lo que **no inventa explicaciones ni interpretaciones**. Cada noticia conserva el enlace a su fuente.
+`/noticias` y el resumen diario muestran titular, medio, fecha, fragmento disponible y **Por qué importa**. Para una beca, por ejemplo, puede aparecer el plazo o la dedicación que publicó el organizador. Se prefiere el enlace al artículo original. Cuando el RSS solo ofrece una redirección, el botón lo identifica como **Abrir noticia vía Google News**.
 
 ### Alertas importantes
 

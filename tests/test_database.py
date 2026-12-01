@@ -61,6 +61,22 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(migrated.get(1)["daily_time"], "07:30")
         self.assertEqual(migrated.get(1)["voice_enabled"], 0)
 
+    def test_subtopics_migrate_existing_preferences_once(self):
+        for chat_id in (1, 2):
+            self.db.subscribe(chat_id, chat_id, "07:35")
+        with self.db.connect() as conn:
+            conn.execute("DELETE FROM preferences")
+            conn.executemany("INSERT INTO preferences VALUES (?,?)", [(1, "colombia"), (2, "ia")])
+            conn.execute("PRAGMA user_version=0")
+            conn.execute("ALTER TABLE news_history DROP COLUMN practical_detail")
+            conn.execute("ALTER TABLE news_history DROP COLUMN related_headlines")
+        migrated = Database(self.db.path)
+        self.assertEqual(set(migrated.topics(1)), {"colombia", "barranquilla"})
+        self.assertEqual(migrated.topics(2), ["ia"])
+        self.assertEqual(migrated.get(1)["daily_time"], "07:35")
+        migrated.toggle_topic(1, "barranquilla")
+        self.assertEqual(Database(self.db.path).topics(1), ["colombia"])
+
     def test_validate_time(self):
         self.assertEqual(validate_time("08:00"), "08:00")
         for bad in ["24:00", "8:00", "12:60", "08:00:01", "foobar"]:

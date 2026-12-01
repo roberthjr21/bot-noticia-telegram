@@ -49,7 +49,7 @@ def audio_text(settings: dict, enabled: bool, default_voice: str) -> str:
         f"Velocidad: <b>{escape(rate[0])}</b>\n\n"
         "Elige las opciones con los botones. Las duraciones son máximos aproximados: "
         "si las fuentes aportan pocos datos, el audio será más corto. "
-        "Puedes usar /escuchar para probarlo ahora."
+        "El botón del resumen y /escuchar leen la edición completa con tu voz y velocidad."
     )
 
 
@@ -63,6 +63,6 @@ def audio_keyboard(settings: dict, enabled: bool) -> InlineKeyboardMarkup:
         [option(label, settings["audio_mode"] == key, f"audio:mode:{key}") for key, (label, _) in AUDIO_MODES.items()],
         [option(label, settings["voice_key"] == key, f"audio:voice:{key}") for key, (label, _) in AUDIO_VOICES.items()],
         [option(label, settings["rate_key"] == key, f"audio:rate:{key}") for key, (label, _) in AUDIO_RATES.items()],
-        [InlineKeyboardButton("🎧 Probar narración", callback_data="news:listen")],
+        [InlineKeyboardButton("🎧 Escuchar el último resumen", callback_data="news:listen")],
         [InlineKeyboardButton("🏠 Volver al menú", callback_data="menu:home")],
     ])

@@ -67,11 +67,17 @@ async def send_spoken_news(
     intro: str | None = None,
 ) -> None:
     """Genera y envía audio; los fallos se manejan en el llamador."""
+    script = speech_text(items, scheduled=scheduled, mode=mode, intro=intro)
+    await send_narration(context, chat_id, script, voice_name=voice_name, rate=rate)
+
+
+async def send_narration(
+    context: ContextTypes.DEFAULT_TYPE, chat_id: int, script: str, *, voice_name: str, rate: str,
+) -> None:
     if rate not in {value[1] for value in AUDIO_RATES.values()}:
         raise ValueError("Velocidad de audio desconocida")
     import edge_tts  # Import diferido; las pruebas no requieren internet.
 
-    script = speech_text(items, scheduled=scheduled, mode=mode, intro=intro)
     with TemporaryDirectory(prefix="newsbot_audio_") as temp:
         mp3 = Path(temp) / "noticias.mp3"
         await asyncio.wait_for(

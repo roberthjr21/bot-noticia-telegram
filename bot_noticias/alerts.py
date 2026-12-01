@@ -63,10 +63,12 @@ def alert_message(item: NewsItem) -> str:
         ) + "\n"
     else:
         detail = ""
+    change = f"Actualización · {escape(item.update_note)}\n" if item.update_note else ""
     return (
         "🔔 <b>Novedad destacada</b>\n\n"
         f"<b>{escape(item.title)}</b>\n"
         f"Medio: {escape(item.source)}\n"
+        f"{change}"
         f"{detail}"
         f'<a href="{escape(item.url, quote=True)}">🔗 Leer la noticia</a>\n\n'
         "<i>Selección automática por palabras clave. No es una alerta de emergencia ni "

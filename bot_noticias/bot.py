@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Sequence
 from datetime import datetime, time, timedelta, timezone
 from html import escape
 import logging
 
-from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
 from telegram.constants import ChatType, ParseMode
 from telegram.error import Forbidden, TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes
@@ -15,8 +17,9 @@ from .audio_settings import AUDIO_MODES, AUDIO_RATES, AUDIO_VOICES, audio_keyboa
 from .config import Config, validate_time
 from .database import Database
 from .news import TOPICS, NewsItem, get_news
-from .voice import send_spoken_news
-from .summaries import format_news_message, format_weekly_message
+from .editorial import choose_stories
+from .voice import send_narration, send_spoken_news
+from .summaries import format_news_message, format_weekly_message, narration_from_message
 from .weekly import choose_weekly
 from .alerts import choose_alert, in_quiet_hours, alert_message
 from .diagnostics import diagnostic_text
@@ -202,9 +205,53 @@ def schedule_user(app: Application, chat_id: int) -> None:
             )
 
 
-def message_for_items(items: list[NewsItem], config: Config, scheduled: bool) -> str:
+def message_for_items(items: list[NewsItem], config: Config, scheduled: bool, *, general_fallback: bool = False) -> str:
     """Conserva la interfaz antigua; delega el formato trazable a summaries.py."""
-    return format_news_message(items, config.timezone_name, scheduled=scheduled)
+    return format_news_message(items, config.timezone_name, scheduled=scheduled, general_fallback=general_fallback)
+
+
+def delivery_lock(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> asyncio.Lock:
+    """La entrega manual, el trabajo diario y las alertas comparten el historial del chat."""
+    locks = context.application.bot_data.setdefault("delivery_locks", {})
+    return locks.setdefault(chat_id, asyncio.Lock())
+
+
+async def send_summary_message(context: ContextTypes.DEFAULT_TYPE, chat_id: int, content: str,
+                               items: Sequence[NewsItem] = ()) -> Message:
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🎧 Escuchar este resumen", callback_data="news:replay")],
+        [InlineKeyboardButton("🏠 Abrir menú", callback_data="news:menu")],
+    ])
+    message = await context.bot.send_message(chat_id=chat_id, text=content, parse_mode=ParseMode.HTML,
+                                             disable_web_page_preview=True, reply_markup=keyboard)
+    get_db(context).record_digest(chat_id, message.message_id, narration_from_message(content), items)
+    return message
+
+
+async def replay_digest(context: ContextTypes.DEFAULT_TYPE, chat_id: int, message: Message | None = None) -> None:
+    db = get_db(context)
+    script = db.digest_audio(chat_id, message.message_id if message else None)
+    # Telegram puede conservar el mensaje original después de purgar el historial local.
+    if (not script and isinstance(message, Message) and message.chat_id == chat_id
+            and message.from_user and message.from_user.id == context.bot.id
+            and message.text and message.reply_markup
+            and any(b.callback_data == "news:replay" for row in message.reply_markup.inline_keyboard for b in row)):
+        script = narration_from_message(message.text_html)
+    if script is None:
+        if message is None:
+            # Primer uso de /escuchar: todavía no existe un resumen que narrar.
+            await send_digest(context, chat_id, db.topics(chat_id), force_audio=True)
+        else:
+            await context.bot.send_message(chat_id, "Ese resumen no está guardado. Puedes pedir uno nuevo con /noticias.")
+        return
+    settings = db.audio_settings(chat_id)
+    try:
+        await send_narration(context, chat_id, script,
+                             voice_name=resolve_voice(settings["voice_key"], get_config(context).tts_voice),
+                             rate=AUDIO_RATES[settings["rate_key"]][1])
+    except Exception:
+        logger.exception("No se pudo narrar el resumen guardado para %s", chat_id)
+        await context.bot.send_message(chat_id, "La voz no está disponible ahora. Puedes reintentar desde el mismo resumen.")
 
 
 async def send_digest(
@@ -214,14 +261,43 @@ async def send_digest(
     *,
     scheduled: bool = False,
     force_audio: bool = False,
+    general_fallback: bool = True,
 ) -> None:
     db = get_db(context)
     config = get_config(context)
-    # Los resúmenes automáticos no repiten enlaces ya enviados anteriormente.
+    async with delivery_lock(context, chat_id):
+        delivery = await deliver_digest_text(context, chat_id, topics, scheduled, general_fallback)
+    if not delivery:
+        return
+    message, items = delivery
+    subscriber = db.get(chat_id)
+    if force_audio:
+        await replay_digest(context, chat_id, message)
+    elif subscriber and subscriber.get("voice_enabled"):
+        try:
+            audio = db.audio_settings(chat_id)
+            await send_spoken_news(
+                context, chat_id, items, scheduled=scheduled,
+                voice_name=resolve_voice(audio["voice_key"], config.tts_voice),
+                mode=audio["audio_mode"], rate=AUDIO_RATES[audio["rate_key"]][1],
+            )
+        except Exception:
+            logger.exception("No se pudo generar o enviar el audio para %s", chat_id)
+            await context.bot.send_message(
+                chat_id, "⚠️ No pude generar el audio ahora. Ya tienes las noticias en texto. "
+                         "Puedes volver a escucharlas con el botón del resumen.",
+            )
+
+
+async def deliver_digest_text(context: ContextTypes.DEFAULT_TYPE, chat_id: int, topics: list[str],
+                              scheduled: bool, general_fallback: bool) -> tuple[Message, list[NewsItem]] | None:
+    db = get_db(context)
+    config = get_config(context)
     result = await get_news(
         topics,
         limit=5,
-        excluded_fingerprints=db.delivered_fingerprints(chat_id) if scheduled else None,
+        excluded_fingerprints=db.delivered_fingerprints(chat_id),
+        history=db.story_history(chat_id), general_fallback=general_fallback,
     )
     context.application.bot_data["rss_status"] = {
         "at": datetime.now(config.timezone).strftime("%d/%m/%Y %H:%M"),
@@ -241,36 +317,13 @@ async def send_digest(
                      "Prueba agregando temas con /temas o vuelve a consultar más tarde."
         )
         return
-    content = message_for_items(items, config, scheduled)
-    await context.bot.send_message(
-        chat_id=chat_id,
-        text=content,
-        parse_mode=ParseMode.HTML,
-        disable_web_page_preview=True,
-        reply_markup=main_keyboard() if not scheduled else None,
-    )
-    db.record_news(chat_id, items)
+    content = message_for_items(items, config, scheduled, general_fallback=result.general_fallback)
+    message = await send_summary_message(context, chat_id, content, items)
     if scheduled:
         db.mark_delivered(chat_id, [item.fingerprint for item in items])
         db.mark_delivery(chat_id, "daily", datetime.now(config.timezone).date().isoformat())
 
-    subscriber = db.get(chat_id)
-    if force_audio or (subscriber and subscriber.get("voice_enabled")):
-        try:
-            audio = db.audio_settings(chat_id)
-            await send_spoken_news(
-                context, chat_id, items, scheduled=scheduled,
-                voice_name=resolve_voice(audio["voice_key"], config.tts_voice),
-                mode=audio["audio_mode"],
-                rate=AUDIO_RATES[audio["rate_key"]][1],
-            )
-        except Exception:
-            logger.exception("No se pudo generar o enviar el audio para %s", chat_id)
-            await context.bot.send_message(
-                chat_id,
-                "⚠️ No pude generar el audio ahora. Ya tienes las noticias en texto. "
-                "Comprueba la conexión a internet e inténtalo de nuevo con /escuchar.",
-            )
+    return message, items
 
 
 async def send_daily_job(context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -293,7 +346,7 @@ async def send_daily_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         logger.exception("Error preparando el resumen para %s", chat_id)
 
 
-async def send_weekly_preview(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> None:
+async def send_weekly_preview(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> list[dict] | None:
     """Envía un resumen del historial sin alterar la programación ni el control de duplicados."""
     db = get_db(context)
     config = get_config(context)
@@ -306,10 +359,7 @@ async def send_weekly_preview(context: ContextTypes.DEFAULT_TYPE, chat_id: int) 
                      "(mínimo 3). Se acumularán con los próximos envíos."
         )
         return
-    await context.bot.send_message(
-        chat_id=chat_id, text=format_weekly_message(selected, config.timezone_name),
-        parse_mode=ParseMode.HTML, disable_web_page_preview=True,
-    )
+    await send_summary_message(context, chat_id, format_weekly_message(selected, config.timezone_name))
     return selected
 
 
@@ -387,26 +437,30 @@ async def send_alerts_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     midnight_utc = local_now.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
     for sub in subscribers:
         chat_id = sub["chat_id"]
-        if db.sent_count_since(chat_id, "alert", midnight_utc) >= 2:
-            continue
-        item = choose_alert(result.items, db.topics(chat_id), db.delivered_fingerprints(chat_id), datetime.now(timezone.utc))
-        if item is None or not db.claim_delivery(chat_id, "alert", item.fingerprint):
-            continue
-        try:
-            await context.bot.send_message(
-                chat_id=chat_id, text=alert_message(item),
-                parse_mode=ParseMode.HTML, disable_web_page_preview=True,
-            )
-            db.record_news(chat_id, [item])
-            db.mark_delivered(chat_id, [item.fingerprint])
-            db.mark_delivery(chat_id, "alert", item.fingerprint)
-        except Forbidden:
-            db.release_delivery(chat_id, "alert", item.fingerprint)
-            db.set_feature(chat_id, "alerts_enabled", False)
-            logger.warning("El usuario %s bloqueó el bot; alertas desactivadas.", chat_id)
-        except Exception:
-            db.release_delivery(chat_id, "alert", item.fingerprint)
-            logger.exception("Error enviando alerta a %s", chat_id)
+        async with delivery_lock(context, chat_id):
+            if db.sent_count_since(chat_id, "alert", midnight_utc) >= 2:
+                continue
+            now = datetime.now(timezone.utc)
+            excluded = db.delivered_fingerprints(chat_id)
+            unseen = choose_stories(result.items, db.story_history(chat_id), excluded, now, 50)
+            item = choose_alert(unseen, db.topics(chat_id), excluded, now)
+            if item is None or not db.claim_delivery(chat_id, "alert", item.fingerprint):
+                continue
+            try:
+                await context.bot.send_message(
+                    chat_id=chat_id, text=alert_message(item),
+                    parse_mode=ParseMode.HTML, disable_web_page_preview=True,
+                )
+                db.record_news(chat_id, [item])
+                db.mark_delivered(chat_id, [item.fingerprint])
+                db.mark_delivery(chat_id, "alert", item.fingerprint)
+            except Forbidden:
+                db.release_delivery(chat_id, "alert", item.fingerprint)
+                db.set_feature(chat_id, "alerts_enabled", False)
+                logger.warning("El usuario %s bloqueó el bot; alertas desactivadas.", chat_id)
+            except Exception:
+                db.release_delivery(chat_id, "alert", item.fingerprint)
+                logger.exception("Error enviando alerta a %s", chat_id)
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -442,7 +496,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "/alertas — configurar alertas destacadas\n"
         "/semanal — configurar resumen semanal\n"
         "/diagnostico — consultar estado del bot\n"
-        "/escuchar — recibir noticias en audio ahora\n"
+        "/escuchar — oír el último resumen o aquel al que respondas\n"
         "/categoria ia — consultar una categoría\n"
         "/temas — activar o desactivar categorías\n"
         "/hora 08:00 — cambiar hora diaria (24 h)\n"
@@ -575,8 +629,7 @@ async def listen_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not db.get(chat_id):
         await update.message.reply_text("Primero envía /start para configurar el bot.")
         return
-    await update.message.reply_text("🎧 Preparando tus noticias narradas. Puede tardar unos segundos...")
-    await send_digest(context, chat_id, db.topics(chat_id), force_audio=True)
+    await replay_digest(context, chat_id, update.message.reply_to_message)
 
 
 async def category_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -592,7 +645,7 @@ async def category_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         await update.message.reply_text("Primero envía /start para configurar el bot.")
         return
     await update.message.reply_text("🔎 Consultando " + TOPICS[topic][1] + "...")
-    await send_digest(context, update.effective_chat.id, [topic])
+    await send_digest(context, update.effective_chat.id, [topic], general_fallback=False)
 
 
 async def topics_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -680,12 +733,10 @@ async def sources_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
     await update.message.reply_text(
         "📰 <b>Fuentes y funcionamiento</b>\n\n"
-        "Este bot consulta <b>Google News RSS</b> en español para localizar titulares "
-        "publicados por medios de comunicación. Incluye título, medio, enlace "
-        "y, si existe, un fragmento del RSS.\n\n"
-        "No genera artículos, no inventa resúmenes con IA, ni requiere claves de APIs de pago. "
-        "La disponibilidad y selección dependen del RSS de Google News. "
-        "Lee las notas originales para contrastar la información.",
+        "Leemos los RSS de la Alcaldía de Barranquilla, PlayStation Latinoamérica, Xataka y BBC Mundo, "
+        "junto con Google News en español. "
+        "Se priorizan la relevancia, la fecha y el anuncio original. Cada noticia enlaza al artículo disponible. "
+        "Los fragmentos proceden del RSS y se distinguen de la explicación de su interés para ti.",
         parse_mode=ParseMode.HTML,
     )
 
@@ -711,7 +762,11 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await callback.message.reply_text("Primero envía /start para comenzar.")
         return
     data = callback.data or ""
-    if data == "menu:home":
+    if data == "news:replay":
+        await replay_digest(context, chat_id, callback.message)
+    elif data == "news:menu":
+        await callback.message.reply_text("🏠 Menú principal", reply_markup=main_keyboard())
+    elif data == "menu:home":
         await callback.edit_message_text("🏠 <b>Menú principal</b>", parse_mode=ParseMode.HTML, reply_markup=main_keyboard())
     elif data == "menu:topics" or data.startswith("topic:"):
         if data.startswith("topic:"):
@@ -824,8 +879,7 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await callback.message.reply_text("🔎 Buscando noticias recientes...")
         await send_digest(context, chat_id, db.topics(chat_id))
     elif data == "news:listen":
-        await callback.message.reply_text("🎧 Preparando las noticias narradas...")
-        await send_digest(context, chat_id, db.topics(chat_id), force_audio=True)
+        await replay_digest(context, chat_id)
 
 
 async def post_init(application: Application) -> None:
